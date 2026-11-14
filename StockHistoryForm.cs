@@ -4,15 +4,20 @@ public class StockHistoryForm : Form
 {
     private readonly long? _stockItemId;
     private readonly DataGridView _grid;
-    private readonly Label _lblSummary;
+    private readonly Label _cardStock;
+    private readonly Label _cardStitching;
+    private readonly Label _cardTotal;
     private readonly DateTimePicker _dtFrom;
     private readonly DateTimePicker _dtTo;
+    private readonly ComboBox _cmbShow;
+
+    private const string ShowAll = "All", ShowStock = "Stock Sale", ShowStitching = "Stitching";
 
     public StockHistoryForm(long? stockItemId)
     {
         _stockItemId = stockItemId;
 
-        Text          = "Stock Sale History";
+        Text          = "Sale History";
         StartPosition = FormStartPosition.CenterParent;
         ClientSize    = new Size(1180, 636);
         MinimumSize   = new Size(1000, 480);
@@ -20,18 +25,19 @@ public class StockHistoryForm : Form
         Font          = new Font("Segoe UI", 10f);
 
         var header = new Panel { Dock = DockStyle.Top, Height = 56, BackColor = Theme.DarkGrey };
-        header.Controls.Add(new Label
+        var title = new Label
         {
             Text      = "Sale History",
             ForeColor = Theme.TextOnDark,
             Font      = new Font("Segoe UI", 14f, FontStyle.Bold),
             AutoSize  = true,
             Location  = new Point(20, 14)
-        });
+        };
+        header.Controls.Add(title);
         header.Controls.Add(Theme.AccentDivider(DockStyle.Bottom));
         Controls.Add(header);
 
-        var filterBar = new Panel { Dock = DockStyle.Top, Height = 58, BackColor = Theme.NormalGrey };
+        var filterBar = new Panel { Dock = DockStyle.Top, Height = 104, BackColor = Theme.NormalGrey };
         filterBar.Controls.Add(Theme.AccentDivider(DockStyle.Bottom));
 
         var lblFrom = new Label
@@ -106,6 +112,45 @@ public class StockHistoryForm : Form
         btnExport.Click += BtnExport_Click;
         filterBar.Controls.Add(btnExport);
 
+        // Second row: what to show (stock sales, stitching from the slips, or both) and
+        // quick date ranges.
+        filterBar.Controls.Add(new Label
+        {
+            Text      = "Show:",
+            ForeColor = Theme.TextOnNormal,
+            Font      = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+            AutoSize  = true,
+            Location  = new Point(20, 66)
+        });
+        _cmbShow = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Location      = new Point(74, 61),
+            Size          = new Size(150, 28),
+            Font          = new Font("Segoe UI", 9.5f)
+        };
+        _cmbShow.Items.AddRange(new object[] { ShowAll, ShowStock, ShowStitching });
+        _cmbShow.SelectedItem = ShowAll;
+        _cmbShow.SelectedIndexChanged += (_, _) => LoadData();
+        filterBar.Controls.Add(_cmbShow);
+
+        void AddRangeButton(string text, int left, int width, Func<(DateTime From, DateTime To)> range)
+        {
+            var btn = MakeButton(text, Theme.NormalGrey, Theme.TextOnNormal, new Point(left, 59), new Size(width, 32));
+            btn.Click += (_, _) =>
+            {
+                var (from, to) = range();
+                _dtFrom.Value = from;
+                _dtTo.Value   = to;
+                LoadData();
+            };
+            filterBar.Controls.Add(btn);
+        }
+        var monthStart = new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1);
+        AddRangeButton("Today",      246, 90,  () => (DateTime.Today, DateTime.Today));
+        AddRangeButton("This Month", 344, 120, () => (monthStart, DateTime.Today));
+        AddRangeButton("Last Month", 472, 120, () => (monthStart.AddMonths(-1), monthStart.AddDays(-1)));
+
         Controls.Add(filterBar);
 
         _dtFrom.Value = DefaultFrom();
@@ -113,18 +158,6 @@ public class StockHistoryForm : Form
 
         var footer = new Panel { Dock = DockStyle.Bottom, Height = 56, BackColor = Theme.DarkGrey };
         footer.Controls.Add(Theme.AccentDivider(DockStyle.Top));
-
-        _lblSummary = new Label
-        {
-            Font      = new Font("Segoe UI", 9.5f),
-            ForeColor = Theme.TextOnDark,
-            AutoSize  = false,
-            TextAlign = ContentAlignment.MiddleLeft,
-            Location  = new Point(16, 11),
-            Size      = new Size(footer.Width - 16 - 128, 33),
-            Anchor    = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
-        };
-        footer.Controls.Add(_lblSummary);
 
         var btnClose = MakeButton("Close", Theme.NormalGrey, Theme.TextOnNormal,
             new Point(footer.Width - 114, 11), new Size(100, 33));
@@ -154,6 +187,7 @@ public class StockHistoryForm : Form
         };
         _grid.RowTemplate.Height = 36;
         _grid.Columns.Add("colDate",     "Sold On");
+        _grid.Columns.Add("colKind",     "Type");
         _grid.Columns.Add("colCustomer", "Customer");
         _grid.Columns.Add("colType",     "Suit Type");
         _grid.Columns.Add("colColor",    "Color");
@@ -164,6 +198,7 @@ public class StockHistoryForm : Form
         _grid.Columns.Add("colUpdated",  "Item Updated");
 
         _grid.Columns["colDate"]!.FillWeight     = 110;
+        _grid.Columns["colKind"]!.FillWeight     = 75;
         _grid.Columns["colCustomer"]!.FillWeight = 110;
         _grid.Columns["colType"]!.FillWeight     = 90;
         _grid.Columns["colColor"]!.FillWeight    = 70;
@@ -198,6 +233,28 @@ public class StockHistoryForm : Form
         Theme.UseAppIcon(this);
         Shown += (_, _) => Theme.CenterButtons(this);
 
+        // Totals as boxes like the dashboard's. Built after ScaleToDpi: StatCard already
+        // sizes itself for the DPI, and scaling it a second time would double it.
+        _cardStock     = Theme.StatCard(this);
+        _cardStitching = Theme.StatCard(this);
+        _cardTotal     = Theme.StatCard(this);
+        // They sit in the "Sale History" title bar, right after the title, vertically centred.
+        var cards = new FlowLayoutPanel
+        {
+            AutoSize     = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = false,
+            BackColor    = Color.Transparent,
+            Margin       = new Padding(0)
+        };
+        cards.Controls.AddRange(new Control[] { _cardStock, _cardStitching, _cardTotal });
+        header.Controls.Add(cards);
+        void PlaceCards() =>
+            cards.Location = new Point(title.Right + LogicalToDeviceUnits(40), (header.Height - cards.Height) / 2);
+        cards.SizeChanged += (_, _) => PlaceCards();
+        header.Resize     += (_, _) => PlaceCards();
+        PlaceCards();
+
         LoadData();
     }
 
@@ -208,17 +265,32 @@ public class StockHistoryForm : Form
         var from = _dtFrom.Value.Date;
         var to   = _dtTo.Value.Date.AddDays(1).AddTicks(-1);
 
-        var sales = Database.GetStockSales(_stockItemId, from, to);
+        var show = _cmbShow.SelectedItem as string ?? ShowAll;
+        var sales = new List<StockSale>();
+        if (show != ShowStitching)
+            sales.AddRange(Database.GetStockSales(_stockItemId, from, to));
+        // Stitching isn't tied to a stock item, so it only joins the full history.
+        if (show != ShowStock && _stockItemId == null)
+            sales.AddRange(Database.GetStitchingSales(from, to));
+        sales = sales.OrderByDescending(s => DateTime.TryParse(s.SoldAt, out var d) ? d : DateTime.MinValue).ToList();
 
         _grid.Rows.Clear();
         foreach (var s in sales)
         {
-            _grid.Rows.Add(StockDate.Long(s.SoldAt), s.CustomerName, s.SuitType, s.Color ?? "-",
+            _grid.Rows.Add(StockDate.Long(s.SoldAt), s.IsStitching ? "Stitching" : "Stock Sale",
+                s.CustomerName, s.SuitType, s.Color ?? "-",
                 s.Qty, s.UnitPrice.ToString("N0"), s.Total.ToString("N0"),
                 StockDate.Short(s.ItemAddedAt), StockDate.Short(s.ItemUpdatedAt));
         }
 
-        _lblSummary.Text = $"{sales.Count} sale(s)   |   {sales.Sum(s => s.Qty)} item(s)   |   Rs {sales.Sum(s => s.Total):N0}";
+        // Separate totals, so "how many suits were stitched this month" is one glance.
+        var stock = sales.Where(s => !s.IsStitching).ToList();
+        var stitched = sales.Where(s => s.IsStitching).ToList();
+        _cardStock.Visible     = show != ShowStitching;
+        _cardStitching.Visible = show != ShowStock && _stockItemId == null;
+        _cardStock.Text     = $"Stock: {stock.Sum(s => s.Qty)} suit(s)   |   Rs {stock.Sum(s => s.Total):N0}";
+        _cardStitching.Text = $"Stitching: {stitched.Sum(s => s.Qty)} suit(s)   |   Rs {stitched.Sum(s => s.Total):N0}";
+        _cardTotal.Text     = $"Total: Rs {sales.Sum(s => s.Total):N0}";
     }
 
     private void BtnExport_Click(object? sender, EventArgs e)

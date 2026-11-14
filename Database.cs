@@ -14,6 +14,8 @@ public class FieldDef
     public string     UnitLabel        { get; init; } = "in";
     public bool       Numeric          { get; init; } = false;
     public bool       HasQuantity      { get; init; } = false;
+    public int        ValueWidth       { get; init; } = 0;     // 0 = default; else the value box width in 96-DPI px
+    public bool       RightToLeft      { get; init; } = false; // Urdu free text: typed and shown right to left
 
     public static implicit operator FieldDef(string name) => new() { Name = name };
 }
@@ -395,16 +397,22 @@ public class Database
                 var priorStatus = priorCmd.ExecuteScalar()?.ToString();
 
                 var priorQtyCmd = conn.CreateCommand();
-                priorQtyCmd.CommandText = "SELECT Quantity FROM Measurements WHERE OrderId=$id AND FieldName=$fn AND Section=$sec";
+                // A slip can have several stitching rows ("+" button), so count all of them.
+                priorQtyCmd.CommandText = "SELECT FieldName, Quantity, Value FROM Measurements WHERE OrderId=$id AND FieldName=$fn AND Section=$sec";
                 priorQtyCmd.Parameters.AddWithValue("$id", o.Id);
                 priorQtyCmd.Parameters.AddWithValue("$fn", CustomerForm.SuitStitchingFieldName);
                 priorQtyCmd.Parameters.AddWithValue("$sec", "Point Of Sale");
-                int.TryParse(priorQtyCmd.ExecuteScalar()?.ToString(), out var priorQty);
+                var priorRows = new List<Measurement>();
+                using (var pr = priorQtyCmd.ExecuteReader())
+                    while (pr.Read())
+                        priorRows.Add(new Measurement {
+                            FieldName = pr["FieldName"].ToString()!,
+                            Quantity  = pr["Quantity"] == DBNull.Value ? null : pr["Quantity"].ToString(),
+                            Value     = pr["Value"] == DBNull.Value ? null : pr["Value"].ToString()
+                        });
+                var priorQty = CustomerForm.CountStitchingSuits(priorRows);
 
-                var newQtyValue = o.Measurements
-                    .FirstOrDefault(m => m.FieldName == CustomerForm.SuitStitchingFieldName && m.Section == "Point Of Sale")
-                    ?.Quantity;
-                int.TryParse(newQtyValue, out var newQty);
+                var newQty = CustomerForm.CountStitchingSuits(o.Measurements.Where(m => m.Section == "Point Of Sale"));
 
                 if (priorStatus == OrderStatus.Ready && newQty > priorQty)
                 {
@@ -621,6 +629,56 @@ public class Database
         return list;
     }
 
+    // Stitching done, read straight from the slips (no table of its own): every "suit
+    // stitching" row on a Point Of Sale slip, dated by the slip's creation date. A row with
+    // an amount but no quantity counts as one suit, like everywhere else in the app.
+    public static List<StockSale> GetStitchingSales(DateTime? from = null, DateTime? to = null)
+    {
+        using var conn = new SqliteConnection(ConnectionString);
+        conn.Open();
+        var cmd = conn.CreateCommand();
+
+        var where = new List<string> { "m.Section = $sec", "m.FieldName = $fn" };
+        if (from != null) where.Add("datetime(o.CreatedAt) >= datetime($from)");
+        if (to != null) where.Add("datetime(o.CreatedAt) <= datetime($to)");
+
+        cmd.CommandText = @"SELECT m.OrderId, o.CustomerId, c.Name, o.CreatedAt, m.Quantity, m.Value
+            FROM Measurements m
+            JOIN Orders o    ON o.Id = m.OrderId
+            JOIN Customers c ON c.Id = o.CustomerId
+            WHERE " + string.Join(" AND ", where) + @"
+            ORDER BY datetime(o.CreatedAt) DESC, m.Id DESC";
+
+        cmd.Parameters.AddWithValue("$sec", "Point Of Sale");
+        cmd.Parameters.AddWithValue("$fn", CustomerForm.SuitStitchingFieldName);
+        if (from != null) cmd.Parameters.AddWithValue("$from", from.Value.ToString("yyyy-MM-dd HH:mm:ss"));
+        if (to != null) cmd.Parameters.AddWithValue("$to", to.Value.ToString("yyyy-MM-dd HH:mm:ss"));
+
+        var list = new List<StockSale>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            var qtyText  = r["Quantity"] == DBNull.Value ? "" : r["Quantity"].ToString()!.Trim();
+            var rateText = r["Value"] == DBNull.Value ? "" : r["Value"].ToString()!.Trim().Replace(",", "");
+            decimal.TryParse(rateText, out var rate);
+            var qty = int.TryParse(qtyText, out var q) ? q : rateText.Length > 0 ? 1 : 0;
+            if (qty <= 0) continue; // empty stitching row on the slip
+
+            list.Add(new StockSale
+            {
+                OrderId      = Convert.ToInt64(r["OrderId"]),
+                CustomerId   = Convert.ToInt64(r["CustomerId"]),
+                CustomerName = r["Name"].ToString()!,
+                SuitType     = "-", // the Type column already says "Stitching"
+                Qty          = qty,
+                UnitPrice    = rate,
+                SoldAt       = r["CreatedAt"] == DBNull.Value ? null : r["CreatedAt"].ToString(),
+                IsStitching  = true
+            });
+        }
+        return list;
+    }
+
     private static StockItem MapStockItem(SqliteDataReader r) => new()
     {
         Id            = Convert.ToInt64(r["Id"]),
@@ -775,28 +833,34 @@ public class Database
         ["Shalwar Kameez"] = new()
         {
             // Plain length fields (Input Field column was empty = shown; no checkboxes)
-            "قمیض لمبائی", "تیرہ", "بازو", "چھاتی", "کمر", "گھیرہ", "گلا", "شلوار لمبائی", "پائنچہ", "شلوار گھیرہ", "بازو موڈا", "کف", "پٹی", "آسن",
+            "قمیض لمبائی", "تیرہ", "بازو", "چھاتی", "کمر", "گھیرہ", "گلا", "شلوار لمبائی", "پائنچہ", "شلوار گھیرہ", "بازو موڈا", "کف", "پاجامہ گھیرہ",
+            new FieldDef { Name = "پٹی", Kind = FieldKind.Both, Options = new[] { "نوک" } }, // inches + نوک option
+            new FieldDef { Name = "چاک پٹی", Kind = FieldKind.Both, Options = new[] { "کاج" } }, // inches + کاج option
+            "کاج",
 
             // Reference/design number fields
             new FieldDef { Name = "سوٹ ڈیزائن", Kind = FieldKind.Text, ValuePlaceholder = "Ref..." },
             new FieldDef { Name = "کڑھائی",     Kind = FieldKind.Text, ValuePlaceholder = "Ref..." },
 
             // Length + style options together (Input Field + CheckBoxes both shown)
-            new FieldDef { Name = "کالر",        Kind = FieldKind.Both, Options = new[] { "سادہ", "گول" }, ValueOptions = new[] { "انچ2 ", "انچ2.5 ", "Other" } },
-            new FieldDef { Name = "بین",         Kind = FieldKind.Both, Options = new[] { "سادہ", "گول" }, ValueOptions = new[] { "انچ", "پونی انچ", "Other" } },
+            new FieldDef { Name = "کالر",        Kind = FieldKind.Both, Options = new[] { "نوک", "گول" }, ValueOptions = new[] { "انچ2 ", "انچ2.5 ", "Other" } },
+            new FieldDef { Name = "بین",         Kind = FieldKind.Both, Options = new[] { "چورس", "گول" }, ValueOptions = new[] { "انچ", "پونی انچ", "Other" } },
             new FieldDef { Name = "فرنٹ پاکٹ",   Kind = FieldKind.Both, Options = new[] { "سادہ", "ڈیزائن" } },
             new FieldDef { Name = "سائیڈ پاکٹ",  Kind = FieldKind.Both, Options = new[] { "ڈبل", "سنگل" } },
-            new FieldDef { Name = "سلائی",       Kind = FieldKind.Both, Options = new[] { "سنگل", "ڈبل", "ٹربل" } },
-            new FieldDef { Name = "سوٹ سلائی",   Kind = FieldKind.Both, Options = new[] { "سادہ", "ڈیزائن" } },
-            new FieldDef { Name = "کف ڈیزائن",   Kind = FieldKind.Both, Options = new[] { "سنگل", "ڈبل", "گول", "چورس کٹ" } },
+            new FieldDef { Name = "سلائی",       Kind = FieldKind.Both, Options = new[] { "سنگل", "ڈبل", "ٹربل", "چمک", "مکمل" } },
+            new FieldDef { Name = "کف ڈیزائن",  Kind = FieldKind.Both, Options = new[] { "سنگل", "ڈبل", "گول", "چورس کٹ" } },
             new FieldDef { Name = "بازو پلیٹ",   Kind = FieldKind.Both, Options = new[] { "سنگل", "ڈبل", "بغیر پلیٹ" } },
             new FieldDef { Name = "تیرہ ڈیزائن", Kind = FieldKind.Both, Options = new[] { "نوک" } },
-            new FieldDef { Name = "بٹن",         Kind = FieldKind.Both, Options = new[] { "سادہ", "فینسی", "میٹل" } },
-            new FieldDef { Name = "شلوار ڈیزائن",  Kind = FieldKind.Both, Options = new[] { "سادہ", "گڈی کاٹ", "پاجامہ" } },
-            new FieldDef { Name = "پائنچہ ڈیزائن", Kind = FieldKind.Both, Options = new[] { "جالی", "ہاتھ کانٹا", "کمپیوٹر کانٹا" } },
+            new FieldDef { Name = "بٹن",         Kind = FieldKind.Both, Options = new[] { "سادہ", "فینسی", "میٹل", "ٹچ بٹن" } },
+            new FieldDef { Name = "شلوار ڈیزائن",  Kind = FieldKind.Both, Options = new[] { "سادہ", "گڈی کاٹ" } },
+            new FieldDef { Name = "پائنچہ ڈیزائن", Kind = FieldKind.Both, Options = new[] { "جالی", "کانٹا" } },
             new FieldDef { Name = "شلوار پاکٹ",    Kind = FieldKind.Both, Options = new[] { "سائیڈ", "زپ" } },
             new FieldDef { Name = "گھیرا ڈیزائن",  Kind = FieldKind.Both, Options = new[] { "گول", "چورس" } },
             new FieldDef { Name = "بازو شیپ",      Kind = FieldKind.Checkbox, Options = new[] { "ہاں" } },
+
+            // Last field: free-text note for any extra detail the customer asks for.
+            new FieldDef { Name = CustomerForm.MeasurementNoteFieldName, Kind = FieldKind.Text,
+                           ValuePlaceholder = "...", UnitLabel = "", ValueWidth = 480, RightToLeft = true },
 
             // بازو جوک, بپ — every column NA in the table, so skipped
         },

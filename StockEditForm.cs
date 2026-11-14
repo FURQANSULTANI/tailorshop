@@ -37,7 +37,7 @@ public class StockEditForm : Form
         int y = 70;
         _txtType     = AddField("Suit Type *",     _item.SuitType, ref y);
         _txtColor    = AddField("Color",           _item.Color ?? "", ref y);
-        _txtQty      = AddField("No. of Items *",  isNew ? "" : _item.Quantity.ToString(), ref y);
+        _txtQty      = AddField("No. of Items",    isNew ? "" : _item.Quantity.ToString(), ref y);
         _txtPurchase = AddField("Purchase Price",  isNew ? "" : _item.PurchasePrice.ToString("0.##"), ref y);
         _txtRetail   = AddField("Retail Price *",  isNew ? "" : _item.RetailPrice.ToString("0.##"), ref y);
 
@@ -114,12 +114,9 @@ public class StockEditForm : Form
             return;
         }
 
-        if (!int.TryParse(_txtQty.Text.Trim(), out var qty) || qty < 0)
-        {
-            MessageBox.Show("Enter a valid number of items.", "Stock", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            _txtQty.Focus();
-            return;
-        }
+        // No. of Items is optional: blank means 0, and a typed "2.5" keeps the whole suits (2).
+        decimal.TryParse(_txtQty.Text.Trim(), out var qtyEntered);
+        var qty = (int)Math.Max(0, Math.Floor(qtyEntered));
 
         if (!decimal.TryParse(_txtRetail.Text.Trim(), out var retail) || retail < 0)
         {

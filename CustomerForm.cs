@@ -199,8 +199,8 @@ public partial class CustomerForm : Form {
             BuildPosFields(curInner, section, existing, () => { RecalculatePos(section); curRelayout(); }, Theme.DarkGrey);
             curRelayout();
 
-            var savedPay = existing.FirstOrDefault(m => m.FieldName == CustomerPayFieldName)?.Value;
-            btnNewSlip!.Visible = !_isNew && _order.Id != 0 && !string.IsNullOrWhiteSpace(savedPay);
+            // Always offered; StartNewSlip itself guards against losing an unsaved slip.
+            btnNewSlip!.Visible = true;
         }
         else if (existing.Count > 0) {
             var defsByName = Database.DefaultFields.TryGetValue(section, out var defs)
@@ -375,12 +375,13 @@ public partial class CustomerForm : Form {
                 Text = value,
                 Tag = "value",
                 Location = new Point(cursorX, BandCentre - LatinInkCentre),
-                Width = Px(90),
+                Width = Px(def.ValueWidth > 0 ? def.ValueWidth : 90),
                 Font = ValueFont,
                 BorderStyle = BorderStyle.None,
                 BackColor = Theme.NormalGrey,
                 ForeColor = Theme.TextOnNormal,
-                TextAlign = HorizontalAlignment.Center,
+                RightToLeft = def.RightToLeft ? RightToLeft.Yes : RightToLeft.No,
+                TextAlign = def.RightToLeft ? HorizontalAlignment.Right : HorizontalAlignment.Center,
                 PlaceholderText = def.ValuePlaceholder
             };
             if (def.Numeric) {
@@ -490,7 +491,11 @@ public partial class CustomerForm : Form {
                     Font = Theme.UrduFont,
                     Location = new Point(cursorX, RowFieldTop + 1)
                 };
-                cb.Width = Math.Max(Px(95), TextRenderer.MeasureText(opt, Theme.UrduFont).Width + 52);
+                // Rows with 4+ options (e.g. سلائی، بٹن) use slimmer chips so the whole row still
+                // fits a small laptop window instead of pushing the last chip and the ✖ off-screen.
+                var compact = def.Options.Length >= 4;
+                cb.Width = Math.Max(Px(compact ? 64 : 95),
+                                    TextRenderer.MeasureText(opt, Theme.UrduFont).Width + (compact ? 28 : 52));
                 cb.FlatAppearance.BorderSize = 0;
                 cb.FlatAppearance.CheckedBackColor = Theme.DeleteAccent;
                 cb.FlatAppearance.MouseOverBackColor = Theme.DarkGrey;
@@ -532,7 +537,8 @@ public partial class CustomerForm : Form {
             cursorX += btnRemove.Width + 12;
         }
 
-        if (def.Name == SuitPurchaseFieldName) {
+        // "+" adds another row of the same kind (e.g. two stitching rates on one bill).
+        if (def.Name == SuitPurchaseFieldName || def.Name == SuitStitchingFieldName) {
             var btnDuplicate = new Button {
                 Location = new Point(cursorX, RowFieldTop + 4),
                 Size = new Size(Px(30), Px(30)),
@@ -582,6 +588,7 @@ public partial class CustomerForm : Form {
     public const string CustomerPayFieldName = "ادا شدہ رقم";
     public const string RemainingFieldName = "سابقہ رقم";
     public const string SuitStitchingFieldName = "سوٹ سلائی";
+    public const string MeasurementNoteFieldName = "نوٹ"; // free-text note, last field of Shalwar Kameez
     public const string SuitPurchaseFieldName = "سوٹ خریداری";
     public const string StockComboTag = "stock";
     public const string StockNonePlaceholder = "-- No stock item --";
@@ -794,6 +801,14 @@ public partial class CustomerForm : Form {
         return total;
     }
 
+    // Suits to stitch on a slip, across every "suit stitching" row (the "+" button can add
+    // several). A row with an amount but a blank quantity still counts as one suit.
+    public static int CountStitchingSuits(IEnumerable<Measurement> posMeasurements) =>
+        posMeasurements
+            .Where(m => m.FieldName == SuitStitchingFieldName)
+            .Sum(m => int.TryParse(m.Quantity, out var qty) ? qty
+                    : string.IsNullOrWhiteSpace(m.Value) ? 0 : 1);
+
     public static decimal ComputePosPaid(List<Measurement> posMeasurements) {
         decimal.TryParse(posMeasurements.FirstOrDefault(m => m.FieldName == CustomerPayFieldName)?.Value, out var paid);
         return paid;
@@ -972,6 +987,18 @@ public partial class CustomerForm : Form {
     }
 
     private void StartNewSlip() {
+        // A new slip replaces the current one on screen, so nothing typed may be lost:
+        // a never-saved slip must be saved first, and unsaved edits need a confirmation.
+        if (_order.Id == 0) {
+            MessageBox.Show("Pehle 'Save Customer' dabayein taake yeh slip save ho jaye, phir New Slip banayein.",
+                "National Tailor", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        if (PosSlipHasUnsavedChanges() &&
+            MessageBox.Show("Is slip mein kuch changes abhi save nahi hui. New Slip banane se woh chali jayengi.\n\nPhir bhi New Slip banayein?",
+                "National Tailor", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            return;
+
         var previousBaaqaya = ComputePosBaaqaya(_order.ForSection("Point Of Sale"));
         var newOrder = new Order { CustomerId = _customer.Id, Status = OrderStatus.Pending };
 
@@ -993,6 +1020,43 @@ public partial class CustomerForm : Form {
 
         _order = newOrder;
         RebuildTab("Point Of Sale");
+    }
+
+    // True when the Point Of Sale rows on screen differ from the saved slip. Rows are
+    // compared as (field, amount, qty) sets; empty rows are ignored on both sides, since
+    // opening an old slip adds an empty Discount row that was never saved.
+    private bool PosSlipHasUnsavedChanges() {
+        if (!_sectionPanels.TryGetValue("Point Of Sale", out var panel)) return false;
+
+        static string? Clean(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
+
+        var onScreen = new List<string>();
+        foreach (Control row in panel.Controls) {
+            if (row is not Panel rowPanel) continue;
+            if (Equals(rowPanel.Tag, TotalRowTag) || Equals(rowPanel.Tag, BaaqayaRowTag)) continue; // computed
+            TextBox? tField = null, tVal = null, tQty = null;
+            foreach (Control c in rowPanel.Controls) {
+                if (c is not TextBox tb) continue;
+                switch (tb.Tag as string) {
+                    case "field": tField = tb; break;
+                    case "value": tVal = tb; break;
+                    case "qty": tQty = tb; break;
+                }
+            }
+            var (field, value, qty) = (Clean(tField?.Text), Clean(tVal?.Text), Clean(tQty?.Text));
+            if (field == null || (value == null && qty == null)) continue;
+            onScreen.Add($"{field}|{value}|{qty}");
+        }
+
+        var saved = _order.ForSection("Point Of Sale")
+            .Select(m => (field: Clean(m.FieldName), value: Clean(m.Value), qty: Clean(m.Quantity)))
+            .Where(m => m.field != null && (m.value != null || m.qty != null))
+            .Select(m => $"{m.field}|{m.value}|{m.qty}")
+            .ToList();
+
+        onScreen.Sort(StringComparer.Ordinal);
+        saved.Sort(StringComparer.Ordinal);
+        return !onScreen.SequenceEqual(saved);
     }
 
     private void RebuildTab(string section) {
@@ -1023,35 +1087,109 @@ public partial class CustomerForm : Form {
         }
 
         using var printDoc = new PrintDocument();
-        printDoc.DocumentName = $"National Tailor - {_customer.Name} - {section}";
+        printDoc.DocumentName = $"National Tailor - {PrintName} - {section}";
         printDoc.PrintPage += PrintPage;
-        ApplyReceiptPaper(printDoc);
+        var paper = LoadPaperChoice();
+        ApplyPaper(printDoc, paper);
 
         using var preview = new PrintPreviewDialog {
             Document = printDoc,
             WindowState = FormWindowState.Maximized,
-            Text = $"Print Preview — {_customer.Name} — {section}"
+            Text = $"Print Preview — {PrintName} — {section}"
         };
         preview.PrintPreviewControl.AutoZoom = false;
         preview.PrintPreviewControl.Zoom = 2.0;
         SelectPreviewZoom(preview, "200%");
+        AddPaperPicker(preview, printDoc, paper);
         preview.ShowDialog(this);
     }
 
-    private const int ReceiptWidthHundredths = 315;
-    private const int ReceiptMaxHeightHundredths = 3900;
+    // Paper choices in the print preview. Sizes are in hundredths of an inch; roll paper
+    // gets a long page (39") so a whole slip prints on one sheet, A5/A4 keep their real size.
+    private record PaperChoice(string Name, int Width, int Height, PaperKind Kind = PaperKind.Custom);
 
-    private static void ApplyReceiptPaper(PrintDocument doc) {
+    private static readonly PaperChoice[] PaperChoices = {
+        new("58mm Roll",            228, 3900),
+        // In-between widths: many 80mm printers only print ~72mm of the roll, and a slip
+        // laid out for the full 80mm gets cut off on the right.
+        new("70mm Roll",            276, 3900),
+        new("72mm Roll",            283, 3900),
+        new("74mm Roll",            291, 3900),
+        new("76mm Roll",            299, 3900),
+        new("78mm Roll",            307, 3900),
+        new("80mm Roll (3 inch)",   315, 3900),
+        new("104mm Roll (4 inch)",  409, 3900),
+        new("A5",                   583,  827, PaperKind.A5),
+        new("A4",                   827, 1169, PaperKind.A4),
+    };
+
+    private const string DefaultPaperName = "80mm Roll (3 inch)";
+
+    // The last paper picked is remembered per computer, next to the database.
+    private static string PaperChoiceFile => Path.Combine(AppPaths.DataFolder, "print-paper.txt");
+
+    private static PaperChoice LoadPaperChoice() {
         try {
-            var existing = doc.PrinterSettings.PaperSizes
-                .Cast<PaperSize>()
-                .FirstOrDefault(p => Math.Abs(p.Width - ReceiptWidthHundredths) <= 12);
+            var saved = File.Exists(PaperChoiceFile) ? File.ReadAllText(PaperChoiceFile).Trim() : "";
+            return PaperChoices.FirstOrDefault(p => p.Name == saved)
+                ?? PaperChoices.First(p => p.Name == DefaultPaperName);
+        }
+        catch {
+            return PaperChoices.First(p => p.Name == DefaultPaperName);
+        }
+    }
+
+    private static void SavePaperChoice(PaperChoice choice) {
+        try { File.WriteAllText(PaperChoiceFile, choice.Name); }
+        catch { }
+    }
+
+    private static void ApplyPaper(PrintDocument doc, PaperChoice choice) {
+        try {
+            // Prefer the printer's own matching size, otherwise define it ourselves. A4/A5 match
+            // by kind. Rolls match by width ±1mm (the list has 2mm steps, so a wider tolerance
+            // would grab a neighbouring size) AND a long page (≥ 11"): matching on width alone
+            // picked "Business Card 55x85mm" for 58mm and cut the slip after 3.3".
+            var sizes = doc.PrinterSettings.PaperSizes.Cast<PaperSize>().ToList();
+            var existing = choice.Kind != PaperKind.Custom
+                ? sizes.FirstOrDefault(p => p.Kind == choice.Kind)
+                : sizes.FirstOrDefault(p => Math.Abs(p.Width - choice.Width) <= 4 && p.Height >= 1100);
 
             doc.DefaultPageSettings.PaperSize = existing
-                ?? new PaperSize("80mm Roll", ReceiptWidthHundredths, ReceiptMaxHeightHundredths);
+                ?? new PaperSize(choice.Name, choice.Width, choice.Height);
 
             doc.DefaultPageSettings.Margins = new Margins(12, 12, 12, 12);
             doc.OriginAtMargins = false;
+        }
+        catch {
+        }
+    }
+
+    // Adds a "Paper:" dropdown to the preview's toolbar; changing it re-lays out the slip.
+    private static void AddPaperPicker(PrintPreviewDialog preview, PrintDocument doc, PaperChoice current) {
+        try {
+            var strip = preview.Controls.OfType<ToolStrip>().FirstOrDefault();
+            if (strip == null) return;
+
+            var combo = new ToolStripComboBox {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                AutoSize = false,
+                Width = preview.LogicalToDeviceUnits(170),
+                ToolTipText = "Printer ke paper ka size"
+            };
+            combo.Items.AddRange(PaperChoices.Select(p => (object)p.Name).ToArray());
+            combo.SelectedItem = current.Name;
+            combo.SelectedIndexChanged += (_, _) => {
+                var choice = PaperChoices.FirstOrDefault(p => p.Name == combo.SelectedItem as string);
+                if (choice == null) return;
+                ApplyPaper(doc, choice);
+                SavePaperChoice(choice);
+                preview.PrintPreviewControl.InvalidatePreview();
+            };
+
+            strip.Items.Add(new ToolStripSeparator());
+            strip.Items.Add(new ToolStripLabel("Paper:"));
+            strip.Items.Add(combo);
         }
         catch {
         }
@@ -1070,6 +1208,42 @@ public partial class CustomerForm : Form {
         }
     }
 
+    // The suit chosen in a suit-purchase row's dropdown, as it should read on the receipt:
+    // "Cotton - Black" for a stock item (without the "(50 left)" count), the typed text for
+    // "Other...", or null when nothing was picked.
+    private static string? PickedSuitName(ComboBox? combo) {
+        if (combo == null) return null;
+        if (combo.SelectedItem is StockItem item)
+            return string.IsNullOrWhiteSpace(item.Color) ? item.SuitType : $"{item.SuitType} - {item.Color}";
+        if (combo.DropDownStyle == ComboBoxStyle.DropDown) {
+            var typed = TypedComboText(combo);
+            if (typed.Length > 0 && typed != StockOtherOption) return typed;
+        }
+        return null;
+    }
+
+    // What is really typed in an editable combo. While "Other..." is still the selected item,
+    // WinForms' ComboBox.Text returns that item ("Other...") instead of the typed name, so
+    // read the edit box's own text from Windows.
+    private static string TypedComboText(ComboBox combo) {
+        if (!combo.IsHandleCreated) return combo.Text.Trim();
+        var text = new System.Text.StringBuilder(GetWindowTextLength(combo.Handle) + 1);
+        GetWindowText(combo.Handle, text, text.Capacity);
+        return text.ToString().Trim();
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int GetWindowTextLength(IntPtr hWnd);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder text, int maxCount);
+
+    // Customer details as typed on the Customer Info tab right now. _customer is only
+    // updated on Save, so a slip printed before saving showed no phone number.
+    private string PrintName => txtName.Text.Trim();
+    private string? PrintPhone => txtPhone.Text.Trim().NullIfEmpty();
+    private string? PrintSerial => txtSerial.Text.Trim().NullIfEmpty();
+
     private List<(string, string)> CollectRows(string section) {
         var list = new List<(string, string)>();
         if (!_sectionPanels.TryGetValue(section, out var panel)) return list;
@@ -1077,6 +1251,7 @@ public partial class CustomerForm : Form {
         foreach (Control row in panel.Controls) {
             if (row is not Panel rowPanel) continue;
             TextBox? tField = null, tVal = null, tQty = null;
+            ComboBox? stockCombo = null;
             var checkedOptions = new List<string>();
             foreach (Control c in rowPanel.Controls) {
                 if (c is TextBox tb) {
@@ -1086,10 +1261,13 @@ public partial class CustomerForm : Form {
                         case "qty": tQty = tb; break;
                     }
                 }
+                else if (c is ComboBox { Tag: StockComboTag } combo) stockCombo = combo;
                 else if (c is CheckBox { Checked: true } cb) checkedOptions.Add(cb.Text);
             }
 
-            var fn = tField?.Text.Trim() ?? "";
+            // A "suit purchase" row prints the suit that was picked (stock item or a name typed
+            // via "Other...") instead of the generic field name.
+            var fn = PickedSuitName(stockCombo) ?? tField?.Text.Trim() ?? "";
             var valParts = new List<string>();
             var v = tVal?.Text.Trim();
             if (!string.IsNullOrEmpty(v))
@@ -1133,24 +1311,53 @@ public partial class CustomerForm : Form {
 
         using var rulePen = new Pen(Color.Black, 1f);
         g.DrawLine(rulePen, x, y, x + pageW, y);
+        y += 4;
+
+        // Shop contact block between two rules; each line wraps to the paper width, so the
+        // long address still fits a 58mm roll.
+        using (var contactFont = new Font("Segoe UI", 7.5f)) {
+            foreach (var full in ShopContactLines) {
+                // A line too wide for the roll splits after "/" (between the two phone
+                // numbers) rather than letting GDI+ break inside a number at its hyphen.
+                var slash = full.IndexOf('/');
+                var parts = g.MeasureString(full, contactFont).Width > pageW && slash > 0
+                    ? new[] { full[..(slash + 1)], full[(slash + 1)..] }
+                    : new[] { full };
+                foreach (var line in parts) {
+                    var h = g.MeasureString(line, contactFont, (int)pageW, centerFormat).Height;
+                    g.DrawString(line, contactFont, darkBrush, new RectangleF(x, y, pageW, h + 1), centerFormat);
+                    y += h;
+                }
+            }
+        }
+        y += 4;
+        g.DrawLine(rulePen, x, y, x + pageW, y);
         y += 6;
 
-        using var infoFont = new Font("Segoe UI", 8f);
-        if (!string.IsNullOrWhiteSpace(_customer.SerialNumber))
-            DrawInfoRow(g, infoFont, darkBrush, grayBrush, x, pageW, ref y, "Serial", _customer.SerialNumber!);
-        DrawInfoRow(g, infoFont, darkBrush, grayBrush, x, pageW, ref y, "Name", _customer.Name);
-        DrawInfoRow(g, infoFont, darkBrush, grayBrush, x, pageW, ref y, "Phone", _customer.Phone ?? "-");
-        DrawInfoRow(g, infoFont, darkBrush, grayBrush, x, pageW, ref y, "Date", DateTime.Now.ToString("dd-MM-yyyy"));
+        // Customer details bold and solid black (grey labels smudge on thermal paper).
+        using var infoFont = new Font("Segoe UI", 8f, FontStyle.Bold);
+        if (PrintSerial != null)
+            DrawInfoRow(g, infoFont, darkBrush, darkBrush, x, pageW, ref y, "Serial", PrintSerial);
+        DrawInfoRow(g, infoFont, darkBrush, darkBrush, x, pageW, ref y, "Name", PrintName);
+        DrawInfoRow(g, infoFont, darkBrush, darkBrush, x, pageW, ref y, "Phone", PrintPhone ?? "-");
+        DrawInfoRow(g, infoFont, darkBrush, darkBrush, x, pageW, ref y, "Date", DateTime.Now.ToString("dd-MM-yyyy"));
 
         y += 4;
         g.DrawLine(rulePen, x, y, x + pageW, y);
         y += 6;
 
-        using var secFont = new Font("Segoe UI", 9.5f, FontStyle.Bold);
         bool isPosSlip = _printSection == "Point Of Sale";
         // "Point Of Sale" is the tab's internal name; the customer's slip says Cash Receipt.
-        g.DrawString(isPosSlip ? "Cash Receipt" : $"{_printSection} Measurements",
-            secFont, darkBrush, new RectangleF(x, y, pageW, 16f), centerFormat);
+        var slipTitle = isPosSlip ? "Cash Receipt" : $"{_printSection} Measurements";
+        // Shrink the title until it fits — on 58mm "Shalwar Kameez Measurements" lost its last "s".
+        var secSize = 9.5f;
+        while (secSize > 6.5f) {
+            using var probe = new Font("Segoe UI", secSize, FontStyle.Bold);
+            if (g.MeasureString(slipTitle, probe).Width <= pageW) break;
+            secSize -= 0.5f;
+        }
+        using var secFont = new Font("Segoe UI", secSize, FontStyle.Bold);
+        g.DrawString(slipTitle, secFont, darkBrush, new RectangleF(x, y, pageW, secFont.GetHeight(g) + 2), centerFormat);
         y += secFont.GetHeight(g) + 5;
 
         using var dottedPen = new Pen(Color.FromArgb(150, 0, 0, 0), 1f) {
@@ -1163,16 +1370,92 @@ public partial class CustomerForm : Form {
 
         const float rowH = 22f;
         const float fractionRowH = 30f;
-        float valueW = pageW * 0.38f;
-        float labelW = pageW - valueW;
+        // Measurement slips: name | value. Cash Receipt: Product | Qty | Amount, where
+        // "2 x 1000" goes under Qty and its total (2,000) under Amount.
+        using var headFont = new Font("Segoe UI", 8.5f, FontStyle.Bold);
+        float valueW = isPosSlip ? pageW * 0.24f : pageW * 0.38f;
+        float qtyW = isPosSlip ? pageW * 0.30f : 0f;
+        if (isPosSlip) {
+            // On 58mm the "Amount" heading would be cut to "Amo..."; widen that column
+            // just enough, taking the space from Qty (which has room to spare).
+            var needed = g.MeasureString("Amount", headFont).Width + 2f;
+            if (needed > valueW) { qtyW -= needed - valueW; valueW = needed; }
+        }
+        float labelW = pageW - qtyW - valueW;
+        float qtyX = x + labelW, valueX = qtyX + qtyW;
+        using var qtyFormat = new StringFormat {
+            Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center,
+            Trimming = StringTrimming.EllipsisCharacter
+        };
+
+        // Column headings over the receipt's line items.
+        if (isPosSlip) {
+            const float headH = 16f;
+            g.DrawString("Product", headFont, darkBrush, new RectangleF(x, y, labelW, headH), labelFormat);
+            g.DrawString("Qty", headFont, darkBrush, new RectangleF(qtyX, y, qtyW, headH), qtyFormat);
+            g.DrawString("Amount", headFont, darkBrush, new RectangleF(valueX, y, valueW, headH), valueFormat);
+            y += headH;
+            g.DrawLine(rulePen, x, y, x + pageW, y);
+            y += 2;
+        }
+
+        // On the receipt the product names use the note's style (bold, 11pt Urdu) so they
+        // stay readable on thermal paper; each row grows to fit the taller Nastaliq line.
+        using var productUrduFont = new Font("Urdu Typesetting", 11f, FontStyle.Bold);
+        using var productLatinFont = new Font("Segoe UI", 8.5f, FontStyle.Bold);
+        // Measurement slips (Shirt, Shalwar Kameez): field names and the measurements
+        // themselves bold and one size up, so the tailor can read them off thermal paper.
+        using var measureUrduFont = new Font("Urdu Typesetting", 12f, FontStyle.Bold);
+        using var measureLatinFont = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+        static bool IsUrdu(string text) => text.Any(ch => ch >= 0x0600 && ch <= 0x06FF);
+        Font LabelFontFor(string text) =>
+            isPosSlip ? (IsUrdu(text) ? productUrduFont : productLatinFont)
+                      : (IsUrdu(text) ? measureUrduFont : measureLatinFont);
+        Font ValueFontFor(string text) =>
+            isPosSlip ? FontFor(text) : (IsUrdu(text) ? measureUrduFont : measureLatinFont);
 
         foreach (var (field, val) in _printRows) {
-            var thisRowH = FractionPattern.IsMatch(val.Trim()) ? fractionRowH : rowH;
+            // The free-text note can be long: its name on one line, the text wrapped over the
+            // full paper width below it (the narrow value column would cut it with "...").
+            if (!isPosSlip && field == MeasurementNoteFieldName) {
+                var noteLabelFont = LabelFontFor(field);
+                var noteFont = ValueFontFor(val);
+                var nameH = g.MeasureString(field, noteLabelFont).Height;
+                g.DrawString(field, noteLabelFont, darkBrush, new RectangleF(x, y, pageW, nameH), labelFormat);
+                y += nameH;
 
-            g.DrawString(field, FontFor(field), darkBrush,
+                using var noteFormat = new StringFormat(IsUrdu(val) ? StringFormatFlags.DirectionRightToLeft : default) {
+                    Alignment = StringAlignment.Near
+                };
+                var noteH = g.MeasureString(val, noteFont, (int)pageW, noteFormat).Height;
+                g.DrawString(val, noteFont, darkBrush, new RectangleF(x, y, pageW, noteH + 1), noteFormat);
+                y += noteH + 2;
+                g.DrawLine(dottedPen, x, y, x + pageW, y);
+                y += 2;
+                continue;
+            }
+
+            var thisRowH = FractionPattern.IsMatch(val.Trim()) ? fractionRowH : rowH;
+            var labelFont = LabelFontFor(field);
+            var valueFont = ValueFontFor(val);
+            // Rows grow to fit the bigger fonts (Nastaliq lines are tall) and a long product
+            // name that wraps onto a second line in the narrower receipt column.
+            thisRowH = Math.Max(thisRowH, g.MeasureString(field, labelFont, (int)labelW).Height);
+            if (!isPosSlip) thisRowH = Math.Max(thisRowH, g.MeasureString(val, valueFont).Height);
+
+            g.DrawString(field, labelFont, darkBrush,
                 new RectangleF(x, y, labelW, thisRowH), labelFormat);
-            DrawValueWithFraction(g, val, FontFor(val), darkBrush,
-                new RectangleF(x + labelW, y, valueW, thisRowH), valueFormat);
+            if (isPosSlip) {
+                var (qtyText, amountText) = SplitReceiptValue(val);
+                if (qtyText.Length > 0)
+                    g.DrawString(qtyText, valueFont, darkBrush, new RectangleF(qtyX, y, qtyW, thisRowH), qtyFormat);
+                g.DrawString(amountText, valueFont, darkBrush,
+                    new RectangleF(valueX, y, valueW, thisRowH), valueFormat);
+            }
+            else {
+                DrawValueWithFraction(g, val, valueFont, darkBrush,
+                    new RectangleF(valueX, y, valueW, thisRowH), valueFormat);
+            }
             y += thisRowH;
             g.DrawLine(dottedPen, x, y, x + pageW, y);
             y += 2;
@@ -1181,6 +1464,12 @@ public partial class CustomerForm : Form {
         y += 6;
         g.DrawLine(rulePen, x, y, x + pageW, y);
         y += 5;
+
+        if (isPosSlip) {
+            y += DrawReceiptNote(g, x, pageW, y) + 4;
+            g.DrawLine(rulePen, x, y, x + pageW, y); // closes the note like the rule above it
+            y += 6;
+        }
 
         using var footerFont = new Font("Segoe UI", 7f);
         g.DrawString("Thank you for your trust!", footerFont, darkBrush,
@@ -1258,6 +1547,49 @@ public partial class CustomerForm : Form {
         g.DrawString(den, fracFont, brush, new RectangleF(fracX, midY + 1f, barWidth, denSize.Height), fracCenterFormat);
     }
 
+    // Splits a receipt value into its Qty and Amount columns, for printing only (nothing
+    // saved changes): "2 x 1000" -> ("2 x 1000", "2,000"); "7100" -> ("", "7,100").
+    // Anything that isn't a number is printed under Amount as it is.
+    private static readonly Regex QtyTimesRate =
+        new(@"^\s*(?<qty>\d+(?:\.\d+)?)\s*x\s*(?<rate>[\d,]+(?:\.\d+)?)\s*$", RegexOptions.IgnoreCase);
+
+    private static (string Qty, string Amount) SplitReceiptValue(string value) {
+        var text = value.Trim();
+        var m = QtyTimesRate.Match(text);
+        if (m.Success
+            && decimal.TryParse(m.Groups["qty"].Value, out var qty)
+            && decimal.TryParse(m.Groups["rate"].Value.Replace(",", ""), out var rate))
+            return (text, (qty * rate).ToString("N0"));
+
+        return decimal.TryParse(text.Replace(",", ""), out var amount)
+            ? ("", amount.ToString("N0"))
+            : ("", text);
+    }
+
+    // Shop contact details printed under the logo on every slip.
+    private static readonly string[] ShopContactLines = {
+        "Phone no. 0301-4992304/0335-6165846",
+        "Address: Ward no.2, Street no.3, Anarkali Bazar, Shahkot"
+    };
+
+    // Shop terms printed at the end of every Cash Receipt.
+    private const string ReceiptNote =
+        "نوٹ :- کپڑے کے رنگ اور بُر کی گارنٹی صرف تین ماہ تک ہو گی۔\n" +
+        "خراب سوٹ کی واپسی بل کے بغیر نہیں ہوگی۔\n" +
+        "خریداری سے 15 دن بعد تک سوٹ واپس یا تبدیل کیا جا سکتا ہے۔";
+
+    // Solid black, bold and wrapped to the paper width: thermal printers smear thin or
+    // grey text, and on a 58mm roll the lines must break instead of running off the edge.
+    private static float DrawReceiptNote(Graphics g, float x, float width, float y) {
+        using var noteFont = new Font("Urdu Typesetting", 11f, FontStyle.Bold);
+        using var format = new StringFormat(StringFormatFlags.DirectionRightToLeft) {
+            Alignment = StringAlignment.Near
+        };
+        var size = g.MeasureString(ReceiptNote, noteFont, (int)width, format);
+        g.DrawString(ReceiptNote, noteFont, Brushes.Black, new RectangleF(x, y, width, size.Height + 2), format);
+        return size.Height;
+    }
+
     private static void DrawBrandingFooter(Graphics g, float x, float width, float y, StringFormat format) {
         using var brandFont = new Font("Segoe UI", 6.5f, FontStyle.Bold);
         using var brandBrush = new SolidBrush(Color.Black);
@@ -1274,7 +1606,8 @@ public partial class CustomerForm : Form {
         };
 
         var isUrdu = value.Any(ch => ch >= 0x0600 && ch <= 0x06FF);
-        var valueFont = isUrdu ? Theme.UrduFontSmall : font;
+        using var urduFont = new Font(Theme.UrduFontSmall, font.Style); // follows the label's weight
+        var valueFont = isUrdu ? urduFont : font;
         var rowHeight = isUrdu ? 22f : 14f;
 
         g.DrawString($"{label}:", font, gray, x, y);
@@ -1325,8 +1658,9 @@ public partial class CustomerForm : Form {
                     }
                     else if (c is CheckBox { Checked: true } cb) checkedOptions.Add(cb.Text);
                     else if (c is ComboBox { Tag: string tag } scb && tag == StockComboTag
-                             && scb.DropDownStyle == ComboBoxStyle.DropDown && scb.Text.Trim().Length > 0)
-                        checkedOptions.Add(scb.Text.Trim());
+                             && scb.DropDownStyle == ComboBoxStyle.DropDown
+                             && TypedComboText(scb) is { Length: > 0 } typedSuit && typedSuit != StockOtherOption)
+                        checkedOptions.Add(typedSuit); // the name typed after "Other...", not "Other..." itself
                 }
 
                 var fn = tField?.Text.Trim() ?? "";
@@ -1341,8 +1675,9 @@ public partial class CustomerForm : Form {
             }
         }
 
+        // Stock counts are optional, so selling more than the recorded count is allowed
+        // without a warning (the count may simply go below zero).
         var stock = ReadStockSelections();
-        if (!ConfirmStockAvailability(stock)) return;
 
         Database.SaveCustomer(_customer);
         _order.CustomerId = _customer.Id;
@@ -1384,33 +1719,6 @@ public partial class CustomerForm : Form {
         }
 
         return picks;
-    }
-
-    private bool ConfirmStockAvailability(List<StockSelection> stock) {
-        // Rows can repeat the same item, so availability is judged on the combined quantity.
-        foreach (var group in stock.GroupBy(s => s.StockItemId)) {
-            var item = Database.GetStockItem(group.Key);
-            if (item == null) continue;
-
-            var wanted = group.Sum(s => s.Qty);
-            var alreadyTaken = _order.Id == 0
-                ? 0
-                : Database.GetStockSales(group.Key).Where(x => x.OrderId == _order.Id).Sum(x => x.Qty);
-
-            var available = item.Quantity + alreadyTaken;
-            if (wanted <= available) continue;
-
-            var label = string.IsNullOrWhiteSpace(item.Color) ? item.SuitType : $"{item.SuitType} - {item.Color}";
-            var answer = MessageBox.Show(
-                $"Only {available} item(s) of '{label}' are in stock, but {wanted} are being sold." +
-                Environment.NewLine + Environment.NewLine +
-                "Save anyway? Stock will go negative.",
-                "Stock", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
-
-            if (answer != DialogResult.Yes) return false;
-        }
-
-        return true;
     }
 
 }

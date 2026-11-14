@@ -31,6 +31,10 @@ public class StockSale
     public string?  ItemAddedAt   { get; set; }
     public string?  ItemUpdatedAt { get; set; }
 
+    // Not a DB column: true for stitching rows that Sale History reads from the slips
+    // (Database.GetStitchingSales) and shows alongside the real stock sales.
+    public bool    IsStitching   { get; set; }
+
     public decimal Total => Qty * UnitPrice;
 }
 

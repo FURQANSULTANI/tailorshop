@@ -225,7 +225,7 @@ public class StockForm : Form
                 i.PurchasePrice.ToString("N0"), i.RetailPrice.ToString("N0"),
                 StockDate.Short(i.CreatedAt), StockDate.Short(i.UpdatedAt));
 
-            if (i.Quantity < 5)
+            if (i.Quantity <= 1) // red when only one suit (or none) is left
             {
                 var cell = _grid.Rows[idx].Cells["colQty"];
                 cell.Style.BackColor = Theme.AlertRed;

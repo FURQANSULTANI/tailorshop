@@ -379,8 +379,7 @@ public partial class MainForm : Form {
 
     private void RefreshSummaryCards(decimal totalRemaining, int unstitchedQty = 0) {
         var stockItems = Database.GetStockItems();
-        var totalStockQty = stockItems.Sum(s => s.Quantity);
-        _lblStockCard.Text = $"Stock Items: {stockItems.Count}   |   Qty: {totalStockQty}";
+        _lblStockCard.Text = $"Stock Items: {stockItems.Count}";
         _lblRemainingCard.Text = $"Remaining Total: Rs {totalRemaining:N0}";
         _lblUnstitchedCard.Text = $"Unstitched Suits: {unstitchedQty}";
         BalanceToolbarColumns();
@@ -550,14 +549,7 @@ public partial class MainForm : Form {
         var unstitchedQty = _customers
             .Where(c => c.LatestOrderStatus == OrderStatus.Pending && c.LatestOrderId != null)
             .Where(c => posByOrder.ContainsKey(c.LatestOrderId!.Value))
-            .Sum(c => {
-                var suitField = posByOrder[c.LatestOrderId!.Value]
-                    .FirstOrDefault(m => m.FieldName == CustomerForm.SuitStitchingFieldName);
-                if (suitField == null) return 0;
-                if (int.TryParse(suitField.Quantity, out var qty)) return qty;
-                // A blank quantity on a row that has an amount still means one suit.
-                return string.IsNullOrWhiteSpace(suitField.Value) ? 0 : 1;
-            });
+            .Sum(c => CustomerForm.CountStitchingSuits(posByOrder[c.LatestOrderId!.Value]));
 
         RefreshSummaryCards(rows.Sum(r => r.Baaqaya), unstitchedQty);
     }
