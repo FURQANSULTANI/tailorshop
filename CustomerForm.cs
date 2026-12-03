@@ -1338,7 +1338,7 @@ public partial class CustomerForm : Form {
         using var infoFont = new Font("Segoe UI", 8f, FontStyle.Bold);
         if (PrintSerial != null)
             DrawInfoRow(g, infoFont, darkBrush, darkBrush, x, pageW, ref y, "Serial", PrintSerial);
-        DrawInfoRow(g, infoFont, darkBrush, darkBrush, x, pageW, ref y, "Name", PrintName);
+        DrawInfoRow(g, infoFont, darkBrush, darkBrush, x, pageW, ref y, "Name", PrintName, valueScale: 1.35f);
         DrawInfoRow(g, infoFont, darkBrush, darkBrush, x, pageW, ref y, "Phone", PrintPhone ?? "-");
         DrawInfoRow(g, infoFont, darkBrush, darkBrush, x, pageW, ref y, "Date", DateTime.Now.ToString("dd-MM-yyyy"));
 
@@ -1599,20 +1599,25 @@ public partial class CustomerForm : Form {
 
     private static void DrawInfoRow(Graphics g, Font font,
         Brush dark, Brush gray, float x, float width, ref float y,
-        string label, string value) {
+        string label, string value, float valueScale = 1f) {
         using var valueFormat = new StringFormat {
             Alignment = StringAlignment.Far,
             Trimming = StringTrimming.EllipsisCharacter
         };
 
         var isUrdu = value.Any(ch => ch >= 0x0600 && ch <= 0x06FF);
-        using var urduFont = new Font(Theme.UrduFontSmall, font.Style); // follows the label's weight
-        var valueFont = isUrdu ? urduFont : font;
-        var rowHeight = isUrdu ? 22f : 14f;
+        // valueScale enlarges only the value (used for the customer name); the label keeps its size.
+        using var urduFont = new Font(Theme.UrduFontSmall.FontFamily, Theme.UrduFontSmall.Size * valueScale,
+            font.Style, Theme.UrduFontSmall.Unit); // follows the label's weight
+        using var latinFont = new Font(font.FontFamily, font.Size * valueScale, font.Style, font.Unit);
+        var valueFont = isUrdu ? urduFont : latinFont;
+        var rowHeight = (isUrdu ? 22f : 14f) * valueScale;
 
-        g.DrawString($"{label}:", font, gray, x, y);
+        // A bigger value sits lower on the line, so drop the label to stay level with it.
+        var labelY = valueScale > 1f ? y + (valueFont.GetHeight(g) - font.GetHeight(g)) / 2f : y;
+        g.DrawString($"{label}:", font, gray, x, labelY);
         g.DrawString(value, valueFont, dark, new RectangleF(x + 42f, y, width - 42f, rowHeight), valueFormat);
-        y += isUrdu ? 21f : 13f;
+        y += (isUrdu ? 21f : 13f) * valueScale;
     }
 
     // ── Save ─────────────────────────────────────────────────────────────────

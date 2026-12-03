@@ -443,6 +443,8 @@ public partial class MainForm : Form {
         // DataGridView doesn't DPI-scale its row heights, so scale the designer values here.
         grid.ColumnHeadersHeight = Px(42);
         grid.RowTemplate.Height = Px(36);
+        // Only the customer name is larger than the rest of the row, so it stands out in the list.
+        colName.DefaultCellStyle.Font = new Font(grid.Font.FontFamily, grid.Font.Size + 2f, grid.Font.Style);
         grid.DefaultCellStyle.BackColor = Theme.NormalGrey;
         grid.DefaultCellStyle.ForeColor = Theme.TextOnNormal;
         grid.DefaultCellStyle.SelectionBackColor = Theme.DeleteAccent;
@@ -507,6 +509,13 @@ public partial class MainForm : Form {
         _ => "Mark Ready"
     };
 
+    // Serials are stored as text, so compare their digits as a number ("10" above "9").
+    // Customers without a numeric serial get -1 and sink to the bottom of the list.
+    private static long SerialSortKey(string? serial) {
+        var digits = new string((serial ?? "").Where(char.IsDigit).ToArray());
+        return digits.Length is > 0 and <= 18 ? long.Parse(digits) : -1;
+    }
+
     private void LoadCustomers(string search = "") {
         _customers = Database.GetAllCustomers(search);
 
@@ -521,8 +530,7 @@ public partial class MainForm : Form {
             DateTime.TryParse(c.LatestOrderCreatedAt, out var orderDate);
             return (Customer: c, Baaqaya: baaqaya, OrderDate: orderDate);
         })
-        .OrderByDescending(r => r.Baaqaya > 0)
-        .ThenBy(r => r.Baaqaya > 0 ? r.OrderDate : DateTime.MaxValue)
+        .OrderByDescending(r => SerialSortKey(r.Customer.SerialNumber))
         .ThenBy(r => r.Customer.Name)
         .ToList();
 
